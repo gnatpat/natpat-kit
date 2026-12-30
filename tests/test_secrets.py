@@ -24,7 +24,7 @@ def test_a_deployed_app_with_its_secrets_starts(monkeypatch):
     require_secrets("APP_PASSWORD")
 
 
-@pytest.mark.parametrize("make", [lambda: OnePassword("APP_PASSWORD", app="notes"),
+@pytest.mark.parametrize("make", [lambda: OnePassword("APP_PASSWORD", cookie_prefix="notes"),
                                   lambda: OneToken("MCP_TOKEN")])
 def test_the_login_and_the_token_check_refuse_by_themselves(monkeypatch, make):
     make()

@@ -31,8 +31,8 @@ async def socket(ws):
 
 
 def make_app(**options):
-    options = {"login": OnePassword("APP_PASSWORD", app="notes"), "title": "Notes",
-               "pages": {"/", "/gym"}, "keep": {"d", "id"}, **options}
+    options = {"login": OnePassword("APP_PASSWORD", cookie_prefix="notes"), "title": "Notes",
+               "pages": {"/", "/gym"}, "keep_params": {"d", "id"}, **options}
     return Starlette(
         routes=[Route("/", hello), Route("/gym", hello), Route("/api/x", hello),
                 Route("/health", health), WebSocketRoute("/ws", socket)],

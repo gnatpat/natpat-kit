@@ -16,8 +16,9 @@ from natpat_kit import McpRoute, OnePassword, OneToken, PageHeaders, PasswordGat
 require_secrets("OTHER_API_KEY")        # any the app needs besides the two below
 
 # The last one added sees a request first.
-app.add_middleware(PasswordGate, login=OnePassword("APP_PASSWORD", app="docs"), title="Docs",
-                   accent="#0969da", pages={"/"}, keep={"d"})
+app.add_middleware(PasswordGate, title="Docs", accent="#0969da",
+                   login=OnePassword("APP_PASSWORD", cookie_prefix="docs"),
+                   pages={"/"}, keep_params={"d"})
 app.add_middleware(PageHeaders)
 app.add_middleware(McpRoute, server=mcp, tokens=OneToken("MCP_TOKEN"))
 ```
@@ -26,7 +27,7 @@ Each part works alone. `examples/notes.py` is a whole app you can run.
 
 | Part | What it does |
 |---|---|
-| `PasswordGate` | Signed out, a page in `pages` shows a login form and anything else gets a 401. The cookie lasts a year. Signing in returns to the page the link was for, with the parts of its address named in `keep`. Paths in `open` (`/health`) never need a password. |
+| `PasswordGate` | Every path needs the password, except those in `open` (`/health`). Signed out, the paths in `pages` (`/` unless you say otherwise) show the login form, and any other gets a plain 401. Signing in returns to the page the link was for, with the parts of its address named in `keep_params`: `{"d"}` keeps `?d=abc`. The cookie lasts a year. |
 | `McpRoute` | Answers `/mcp` for `server`, an `MCPServer` from the `mcp` library. The token is the end of the link, `/mcp/<token>`, or an `Authorization: Bearer` header. Also hides the token in the app's log, and logs why a request was refused. |
 | `PageHeaders` | Makes browsers check for a new version on every load, so a deploy shows up on a plain reload, and limits what the page can load (`csp`). The default allows only the app's own files and no inline scripts or styles. A response that sets its own header keeps it. |
 | `require_secrets` | On the server, refuses to start while a secret is empty, so npd puts the previous version back. Does nothing on a laptop. `OnePassword` and `OneToken` call it themselves. |

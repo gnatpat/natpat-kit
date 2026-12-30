@@ -19,7 +19,7 @@ async def picture(request):
 def make_client(**options):
     return TestClient(Starlette(routes=[Route("/", page), Route("/picture", picture)], middleware=[
         Middleware(PageHeaders, **options),
-        Middleware(PasswordGate, login=OnePassword("APP_PASSWORD", app="n"), title="N")]))
+        Middleware(PasswordGate, login=OnePassword("APP_PASSWORD", cookie_prefix="n"), title="N")]))
 
 
 def test_a_browser_checks_for_a_new_version_every_time():

@@ -33,7 +33,7 @@ async def health(request):
 app = Starlette(routes=[Route("/", home), Route("/health", health)])
 
 # The last one added sees a request first.
-app.add_middleware(PasswordGate, login=OnePassword("APP_PASSWORD", app="notes"), title="Notes",
-                   keep={"note"})
+app.add_middleware(PasswordGate, title="Notes", keep_params={"note"},
+                   login=OnePassword("APP_PASSWORD", cookie_prefix="notes"))
 app.add_middleware(PageHeaders)
 app.add_middleware(McpRoute, server=server, tokens=OneToken("MCP_TOKEN"))

@@ -39,7 +39,7 @@ def make_app(tokens=None):
         return PlainTextResponse("home")
     return Starlette(routes=[Route("/", home), Route("/mcpx", home)], lifespan=lifespan, middleware=[
         Middleware(McpRoute, server=server, tokens=tokens or OneToken("MCP_TOKEN")),
-        Middleware(PasswordGate, login=OnePassword("APP_PASSWORD", app="notes"), title="Notes")])
+        Middleware(PasswordGate, login=OnePassword("APP_PASSWORD", cookie_prefix="notes"), title="Notes")])
 
 
 @pytest.fixture

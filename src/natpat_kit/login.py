@@ -46,13 +46,15 @@ class Login(Protocol):
 
 class OnePassword:
     """One password, in an environment variable. Refuses to start on the server
-    without it; anywhere else, no password means the site is open."""
+    without it; anywhere else, no password means the site is open.
 
-    def __init__(self, env: str, *, app: str) -> None:
+    cookie_prefix="docs" makes a cookie called docs_auth. Give each app its own,
+    so their cookies can't be mixed up. Changing it signs everyone out."""
+
+    def __init__(self, env: str, *, cookie_prefix: str) -> None:
         self.env = env
-        # Changing either of these signs everyone out.
-        self.cookie_name = f"{app}_auth"
-        self._salt = f"{app}-session-v1".encode()
+        self.cookie_name = f"{cookie_prefix}_auth"
+        self._salt = f"{cookie_prefix}-session-v1".encode()
         require_secrets(env)
 
     def _cookie(self, password: str) -> str:
@@ -73,24 +75,26 @@ class OnePassword:
 
 
 class PasswordGate:
-    """Lets a request through once its cookie says who it is from.
+    """Every path needs the password, except those in `open`.
 
-    login   checks the password and the cookie, such as OnePassword
-    title   the app's name, on the login page
-    accent  the colour of its button
-    pages   paths a person opens. Signed out, they show the login page;
-            anything else gets a 401
-    open    paths that never need a password
-    keep    the parts of a page's address (?d=...) to come back to after
-            signing in. Others are dropped, as chat apps add their own to links
+    login        checks the password and the cookie, such as OnePassword
+    title        the app's name, on the login page
+    accent       the colour of its button
+    pages        paths a person opens in a browser. They show the login form when
+                 signed out, where any other path answers with a plain 401. It
+                 doesn't change what is protected
+    open         paths that never need a password
+    keep_params  the parts of a page's address to come back to after signing in:
+                 {"d"} keeps ?d=abc. Others are dropped, as chat apps add their
+                 own to links
     """
 
     def __init__(self, app, *, login: Login, title: str, accent: str = "#0969da",
                  pages: Collection[str] = ("/",), open: Collection[str] = ("/health",),
-                 keep: Collection[str] = ()) -> None:
+                 keep_params: Collection[str] = ()) -> None:
         self.app, self.login = app, login
         self.title, self.accent = title, accent
-        self.pages, self.open, self.keep = set(pages), set(open), set(keep)
+        self.pages, self.open, self.keep_params = set(pages), set(open), set(keep_params)
         self._one_at_a_time = asyncio.Lock()
 
     async def __call__(self, scope, receive, send) -> None:
@@ -127,7 +131,7 @@ class PasswordGate:
         path, _, query = address.partition("?")
         if path not in self.pages:
             return "/"
-        kept = [(k, v) for k, v in parse_qsl(query) if k in self.keep]
+        kept = [(k, v) for k, v in parse_qsl(query) if k in self.keep_params]
         return f"{path}?{urlencode(kept)}" if kept else path
 
     async def _login(self, request: Request) -> Response:
