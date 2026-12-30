@@ -14,6 +14,8 @@ from starlette.websockets import WebSocketDisconnect
 from natpat_kit import OnePassword, PasswordGate, person
 
 NGINX = {"x-forwarded-prefix": "/notes/", "x-forwarded-proto": "https"}
+# What Chrome sends when a person opens an address, rather than a script fetching it.
+OPENED = {**NGINX, "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
 
 
 async def hello(request):
@@ -32,7 +34,7 @@ async def socket(ws):
 
 def make_app(**options):
     options = {"login": OnePassword("APP_PASSWORD", cookie_prefix="notes"), "title": "Notes",
-               "pages": {"/", "/gym"}, "keep_params": {"d", "id"}, **options}
+               "keep_params": {"d", "id"}, **options}
     return Starlette(
         routes=[Route("/", hello), Route("/gym", hello), Route("/api/x", hello),
                 Route("/health", health), WebSocketRoute("/ws", socket)],
@@ -57,13 +59,22 @@ def test_with_no_password_set_the_site_is_open():
     assert client.post("/login", data={"password": "x"}).headers["location"] == "/"
 
 
-def test_signed_out_a_page_shows_the_form_and_anything_else_is_a_401(client):
-    page = client.get("/", headers=NGINX)
+@pytest.mark.parametrize("path", ["/", "/gym", "/nope"])
+def test_signed_out_an_address_opened_in_a_browser_shows_the_form(client, path):
+    page = client.get(path, headers=OPENED)
     assert page.status_code == 401
     assert 'action="/notes/login"' in page.text and "<h1>Notes</h1>" in page.text
-    for path in ("/api/x", "/static/app.js", "/nope"):
-        r = client.get(path)
-        assert (r.status_code, r.json()) == (401, {"detail": "Password required."})
+
+
+@pytest.mark.parametrize("accept", ["*/*", "application/json", "text/event-stream", "image/avif,*/*", ""])
+def test_signed_out_what_a_page_fetches_is_a_plain_401(client, accept):
+    r = client.get("/api/x", headers={"accept": accept})
+    assert (r.status_code, r.json()) == (401, {"detail": "Password required."})
+
+
+def test_signed_out_only_opening_an_address_shows_the_form(client):
+    """After a POST there is no address to come back to."""
+    assert client.post("/gym", headers=OPENED).json() == {"detail": "Password required."}
 
 
 def test_health_is_open_so_a_deploy_can_be_checked(client):
@@ -112,33 +123,35 @@ def test_a_wrong_password_shows_the_form_again(client, password):
 
 
 def test_signing_in_returns_to_the_page_the_link_was_for(client):
-    page = client.get("/gym?utm_source=chat&id=7", headers=NGINX).text
+    page = client.get("/gym?utm_source=chat&id=7", headers=OPENED).text
     assert 'name="next" value="/gym?id=7"' in page
     assert sign_in(client, next="/gym?id=7").headers["location"] == "/notes/gym?id=7"
     assert sign_in(client, next="/?d=a&d=b%26").headers["location"] == "/notes/?d=a&d=b%26"
+    assert sign_in(client, next="/a/b.html").headers["location"] == "/notes/a/b.html"
 
 
 @pytest.mark.parametrize("next", [
-    "//evil.com", "https://evil.com", "https://evil.com?d=a", "/\\evil.com", "/login?d=a",
-    "/api/x?d=a", "evil.com?d=a", "\r\nx: y"])
-def test_signing_in_never_goes_anywhere_but_the_apps_pages(client, next):
+    "//evil.com", "https://evil.com", "https://evil.com?d=a", "/\\evil.com", "/a//b", "///evil.com",
+    "evil.com?d=a", "", "/../docs/", "/a/..", "/./x", "/%2Fevil.com", "/a b", "\r\nx: y",
+    "/\r\nx: y", "/a\n"])
+def test_signing_in_never_leaves_the_app(client, next):
     r = sign_in(client, next=next)
     assert r.headers["location"] == "/notes/" and "x" not in r.headers
 
 
 def test_what_a_link_holds_cannot_break_out_of_the_form(client):
-    page = client.get("/", params={"d": '"><script>'}, headers=NGINX).text
+    page = client.get("/", params={"d": '"><script>'}, headers=OPENED).text
     assert "<script>" not in page
 
 
 @pytest.mark.parametrize("prefix", ["//evil.com/", "https://evil.com/", '/"><b>/', "/a//b/"])
 def test_an_odd_prefix_is_ignored(client, prefix):
-    page = client.get("/", headers={"x-forwarded-prefix": prefix}).text
+    page = client.get("/", headers={**OPENED, "x-forwarded-prefix": prefix}).text
     assert 'action="/login"' in page
 
 
 def test_the_form_may_load_nothing_but_its_own_style(client):
-    r = client.get("/")
+    r = client.get("/", headers=OPENED)
     csp = r.headers["content-security-policy"]
     assert "default-src 'none'" in csp and "frame-ancestors 'none'" in csp
     assert r.headers["cache-control"] == "no-cache"

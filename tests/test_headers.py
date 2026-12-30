@@ -44,4 +44,5 @@ def test_the_policy_is_the_apps_choice():
 def test_the_login_form_keeps_its_own_policy(monkeypatch):
     """The strict one would block the form's inline style."""
     monkeypatch.setenv("APP_PASSWORD", "pw")
-    assert "style-src 'unsafe-inline'" in make_client().get("/").headers["content-security-policy"]
+    form = make_client().get("/", headers={"accept": "text/html"})
+    assert "style-src 'unsafe-inline'" in form.headers["content-security-policy"]

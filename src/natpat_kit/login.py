@@ -28,6 +28,9 @@ LOGIN_CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; for
 # nginx sends the app's public path, such as "/docs/". It ends up in the form,
 # the cookie and redirects, so only a plain path will do.
 _PREFIX = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*")
+# A page to come back to after signing in. It has no empty part, as "//other.com"
+# is another site.
+_PAGE = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]*")
 
 
 class Login(Protocol):
@@ -75,26 +78,25 @@ class OnePassword:
 
 
 class PasswordGate:
-    """Every path needs the password, except those in `open`.
+    """Every path needs the password, except those in `open`. Signed out, an
+    address opened in a browser shows the login form, and anything a page
+    fetches gets a plain 401.
 
     login        checks the password and the cookie, such as OnePassword
     title        the app's name, on the login page
     accent       the colour of its button
-    pages        paths a person opens in a browser. They show the login form when
-                 signed out, where any other path answers with a plain 401. It
-                 doesn't change what is protected
     open         paths that never need a password
-    keep_params  the parts of a page's address to come back to after signing in:
-                 {"d"} keeps ?d=abc. Others are dropped, as chat apps add their
-                 own to links
+    keep_params  signing in returns to the address that was opened. These are
+                 the parts after its "?" to keep: {"d"} keeps ?d=abc. Others are
+                 dropped, as chat apps add their own to links
     """
 
     def __init__(self, app, *, login: Login, title: str, accent: str = "#0969da",
-                 pages: Collection[str] = ("/",), open: Collection[str] = ("/health",),
+                 open: Collection[str] = ("/health",),
                  keep_params: Collection[str] = ()) -> None:
         self.app, self.login = app, login
         self.title, self.accent = title, accent
-        self.pages, self.open, self.keep_params = set(pages), set(open), set(keep_params)
+        self.open, self.keep_params = set(open), set(keep_params)
         self._one_at_a_time = asyncio.Lock()
 
     async def __call__(self, scope, receive, send) -> None:
@@ -115,7 +117,8 @@ class PasswordGate:
             return
         if scope["type"] == "websocket":
             response = WebSocketClose(code=1008, reason="Password required.")
-        elif scope["path"] in self.pages:
+        elif scope["method"] == "GET" and "text/html" in request.headers.get("accept", ""):
+            # Only a browser opening an address asks for a page by name.
             response = self._form(request, self._page(f"{scope['path']}?{request.url.query}"))
         else:
             response = JSONResponse({"detail": "Password required."}, status_code=401)
@@ -126,10 +129,9 @@ class PasswordGate:
 
     def _page(self, address: str) -> str:
         """The page an address names, such as "/gym?id=7", or "/". It comes from
-        the form, so it is put together again from what the app allows, and can't
-        lead to another site."""
+        the form, so only a plain path will do, which can't leave the app."""
         path, _, query = address.partition("?")
-        if path not in self.pages:
+        if not _PAGE.fullmatch(path) or {".", ".."} & set(path.split("/")):
             return "/"
         kept = [(k, v) for k, v in parse_qsl(query) if k in self.keep_params]
         return f"{path}?{urlencode(kept)}" if kept else path

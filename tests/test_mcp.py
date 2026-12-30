@@ -103,7 +103,7 @@ def test_get_is_405_so_it_is_not_held_open(client):
 
 
 def test_everything_else_reaches_the_app(client):
-    assert client.get("/").status_code == 401 and "password" in client.get("/").text
+    assert "<form" in client.get("/", headers={"accept": "text/html"}).text
     assert client.get("/mcpx").json() == {"detail": "Password required."}
 
 
