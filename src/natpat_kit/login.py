@@ -8,34 +8,28 @@ import html
 import re
 from collections.abc import Collection, Mapping
 from typing import Protocol
-from urllib.parse import parse_qs, parse_qsl, urlencode
+from urllib.parse import parse_qsl, urlencode
 
 from starlette.requests import HTTPConnection, Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.websockets import WebSocketClose
 
+from natpat_kit.pages import error, page, public_prefix, read_form
 from natpat_kit.people import ME, with_person
-from natpat_kit.secrets import require_secrets, secret
+from natpat_kit.secrets import dev_mode, require_secrets, secret
 
 LOGIN_PATH = "/login"
 COOKIE_MAX_AGE = 365 * 24 * 60 * 60
 # A wrong password waits this long, and passwords are checked one at a time, so
 # guessing is slow however many are sent at once.
 FAILED_LOGIN_DELAY = 1.0
-# The form's own style is inline; it needs nothing else.
-LOGIN_CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; "
-             "base-uri 'none'; frame-ancestors 'none'")
-# nginx sends the app's public path, such as "/docs/". It ends up in the form,
-# the cookie and redirects, so only a plain path will do.
-_PREFIX = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*")
 # A page to come back to after signing in. It has no empty part, as "//other.com"
 # is another site.
 _PAGE = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]*")
 
 
 class Login(Protocol):
-    """How PasswordGate checks who someone is. Write your own for an app with
-    several people."""
+    """How PasswordGate checks who someone is."""
 
     cookie_name: str
 
@@ -48,8 +42,8 @@ class Login(Protocol):
 
 
 class OnePassword:
-    """One password, in an environment variable. Refuses to start on the server
-    without it; anywhere else, no password means the site is open.
+    """One password, in an environment variable. Refuses to start
+    without it, except in DEV_MODE, where no password means the site is open.
 
     cookie_prefix="docs" makes a cookie called docs_auth. Give each app its own,
     so their cookies can't be mixed up. Changing it signs everyone out."""
@@ -72,7 +66,7 @@ class OnePassword:
     def who(self, cookie: str) -> str | None:
         password = secret(self.env)
         if not password:
-            return ME
+            return ME if dev_mode() else None
         right = hmac.compare_digest(cookie.encode(), self._cookie(password).encode())
         return ME if right else None
 
@@ -90,6 +84,11 @@ class PasswordGate:
                  the parts after its "?" to keep: {"d"} keeps ?d=abc. Others are
                  dropped, as chat apps add their own to links
     """
+
+    fields = """<label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password"
+         autofocus required>"""
+    wrong = "That password is not right."
 
     def __init__(self, app, *, login: Login, title: str, accent: str = "#0969da",
                  open: Collection[str] = ("/health",),
@@ -136,8 +135,11 @@ class PasswordGate:
         kept = [(k, v) for k, v in parse_qsl(query) if k in self.keep_params]
         return f"{path}?{urlencode(kept)}" if kept else path
 
+    def _public_page(self, page: str, request: HTTPConnection) -> str:
+        return public_prefix(request) + page[1:]
+
     async def _login(self, request: Request) -> Response:
-        prefix = _public_prefix(request)
+        prefix = public_prefix(request)
         if request.method in ("GET", "HEAD"):
             if self._who(request) is not None:
                 return RedirectResponse(prefix, status_code=303)
@@ -145,73 +147,31 @@ class PasswordGate:
         if request.method != "POST":
             return JSONResponse({"detail": "GET or POST only."}, status_code=405,
                                 headers={"Allow": "GET, POST"})
-        sent = parse_qs((await request.body()).decode("utf-8", errors="replace"))
-        form = {name: values[0] for name, values in sent.items()}
-        page = self._page(form.get("next", "/"))
-        response = RedirectResponse(prefix + page[1:], status_code=303)
+        form = await read_form(request)
+        next_page = self._page(form.get("next", "/"))
+        response = RedirectResponse(self._public_page(next_page, request), status_code=303)
         if self.login.who("") is not None:      # open: there is nothing to sign in to
             return response
         async with self._one_at_a_time:
-            cookie = self.login.sign_in(form)
+            cookie = await asyncio.to_thread(self.login.sign_in, form)
             if cookie is None:
                 await asyncio.sleep(FAILED_LOGIN_DELAY)
-                return self._form(request, page, error="That password is not right.")
-        response.set_cookie(self.login.cookie_name, cookie, max_age=COOKIE_MAX_AGE, path=prefix,
-                            httponly=True, samesite="lax",
-                            secure=request.headers.get("x-forwarded-proto") == "https")
+                return self._form(request, next_page, problem=self.wrong)
+        self._give_cookie(request, response, cookie)
         return response
 
-    def _form(self, request: HTTPConnection, page: str, *, error: str = "",
+    def _give_cookie(self, request: HTTPConnection, response: Response, cookie: str) -> None:
+        response.set_cookie(self.login.cookie_name, cookie, max_age=COOKIE_MAX_AGE,
+                            path=public_prefix(request), httponly=True, samesite="lax",
+                            secure=request.headers.get("x-forwarded-proto") == "https")
+
+    def _form(self, request: HTTPConnection, next_page: str, *, problem: str = "",
               status: int = 401) -> Response:
-        return HTMLResponse(
-            _FORM.format(title=html.escape(self.title), accent=self.accent,
-                         action=html.escape(_public_prefix(request) + LOGIN_PATH[1:]),
-                         next=html.escape(page),
-                         error=f'<p class="error" role="alert">{error}</p>' if error else ""),
-            status_code=status,
-            headers={"Content-Security-Policy": LOGIN_CSP, "Cache-Control": "no-cache"})
-
-
-def _public_prefix(request: HTTPConnection) -> str:
-    raw = request.headers.get("x-forwarded-prefix") or "/"
-    raw = raw if raw.endswith("/") else raw + "/"
-    return raw if _PREFIX.fullmatch(raw) else "/"
-
-
-_FORM = """<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{title}</title>
-    <style>
-      :root {{ color-scheme: light dark; }}
-      body {{ margin: 0; min-height: 100vh; display: grid; place-items: center;
-        background: light-dark(#f6f7f8, #16181b); color: light-dark(#1f2328, #e6e8eb);
-        font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }}
-      form {{ width: min(320px, calc(100vw - 32px)); box-sizing: border-box; padding: 24px;
-        background: light-dark(#fff, #1e2125); border: 1px solid light-dark(#d9dde2, #33383e);
-        border-radius: 10px; }}
-      h1 {{ margin: 0 0 16px; font-size: 18px; }}
-      label {{ display: block; margin-bottom: 6px; font-size: 14px; }}
-      input, button {{ box-sizing: border-box; width: 100%; font: inherit; border-radius: 6px; }}
-      input {{ padding: 10px 12px; margin-bottom: 12px;
-        border: 1px solid light-dark(#c3c9d0, #4a5058); background: transparent; color: inherit; }}
-      button {{ padding: 10px; border: 0; cursor: pointer; background: {accent}; color: #fff;
-        font-weight: 600; }}
-      .error {{ margin: 0 0 12px; color: light-dark(#b42318, #ff8a7a); font-size: 14px; }}
-    </style>
-  </head>
-  <body>
-    <form method="post" action="{action}">
-      <h1>{title}</h1>
-      {error}
-      <input type="hidden" name="next" value="{next}">
-      <label for="password">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password"
-             autofocus required>
-      <button type="submit">Sign in</button>
-    </form>
-  </body>
-</html>
-"""
+        return page(self.title, self.accent, f"""
+<form method="post" action="{html.escape(public_prefix(request) + LOGIN_PATH[1:])}">
+  <h1>{html.escape(self.title)}</h1>
+  {error(problem)}
+  <input type="hidden" name="next" value="{html.escape(next_page)}">
+  {self.fields}
+  <button type="submit">Sign in</button>
+</form>""", status=status)

@@ -1,8 +1,8 @@
 # natpat-kit
 
-The code every app on natpat.net needs identically: a password page, a token
-check for its MCP connector, and headers for its pages. Apps are deployed with
-[npd](https://github.com/gnatpat/npd). It works with FastAPI or plain Starlette.
+The code every app on natpat.net needs identically: accounts and a sign-in page,
+a connector that ChatGPT and Claude can sign in to, and headers for its pages. It
+works with FastAPI or plain Starlette.
 
 ## Using it
 
@@ -11,54 +11,111 @@ uv add "natpat-kit @ git+https://github.com/gnatpat/natpat-kit"
 ```
 
 ```python
-from natpat_kit import McpRoute, OnePassword, OneToken, PageHeaders, PasswordGate, require_secrets
+from natpat_kit import AccountGate, Accounts, McpRoute, PageHeaders, person, require_secrets
 
-require_secrets("OTHER_API_KEY")        # any the app needs besides the two below
+require_secrets("OTHER_API_KEY")        # any the app needs
+accounts = Accounts(cookie_prefix="docs")
 
 # The last one added sees a request first.
-app.add_middleware(PasswordGate, title="Docs", accent="#0969da",
-                   login=OnePassword("APP_PASSWORD", cookie_prefix="docs"), keep_params={"d"})
+app.add_middleware(AccountGate, accounts=accounts, title="Docs", accent="#0969da",
+                   keep_params={"d"})
 app.add_middleware(PageHeaders)
-app.add_middleware(McpRoute, server=mcp, tokens=OneToken("MCP_TOKEN"))
+app.add_middleware(McpRoute, server=mcp, tokens=accounts)
 ```
+
+The app then links to `account` somewhere, and keeps `person(request)` on each
+record. In an MCP tool that is `person(ctx.request_context.request)`. It is a
+permanent id, such as `"1"`; `accounts.name(id)` is what to call them.
 
 Each part works alone. `examples/notes.py` is a whole app you can run.
 
 | Part | What it does |
 |---|---|
-| `PasswordGate` | Every path needs the password, except those in `open` (`/health`). Signed out, an address opened in a browser shows the login form, and anything a page fetches gets a plain 401. Signing in returns to the address that was opened, with the parts after its `?` named in `keep_params`: `{"d"}` keeps `?d=abc`. The cookie lasts a year. |
-| `McpRoute` | Answers `/mcp` for `server`, an `MCPServer` from the `mcp` library. The token is the end of the link, `/mcp/<token>`, or an `Authorization: Bearer` header. Also hides the token in the app's log, and logs why a request was refused. |
+| `Accounts` | The app's people, in one SQLite file: names, scrambled passwords, who is signed in and which chat apps are connected. |
+| `AccountGate` | Every path needs someone signed in, except those in `open` (`/health`). Signed out, an address opened in a browser shows the sign-in form, and anything a page fetches gets a plain 401. Signing in returns to the address that was opened, with the parts after its `?` named in `keep_params`: `{"d"}` keeps `?d=abc`. Adds `/account`, `/join/<key>` and `/allow`. |
+| `McpRoute` | Answers `/mcp` for `server`, an `MCPServer` from the `mcp` library. A chat app is given only that address, and signs the person in with OAuth. |
 | `PageHeaders` | Makes browsers check for a new version on every load, so a deploy shows up on a plain reload, and limits what the page can load (`csp`). The default allows only the app's own files and no inline scripts or styles. A response that sets its own header keeps it. |
-| `require_secrets` | On the server, refuses to start while a secret is empty, so npd puts the previous version back. Does nothing on a laptop. `OnePassword` and `OneToken` call it themselves. |
-
-With no secrets set, as on a laptop, the site is open but the connector is
-closed. To try a connector locally, set any `MCP_TOKEN`.
+| `require_secrets` | Refuses to start while a secret is empty, except in `DEV_MODE`. |
 
 The app must be made at import or in a `create_app()` factory, not in its
 lifespan: uvicorn ignores an error there and serves anyway.
 
-`PasswordGate` works out its public address from nginx's `X-Forwarded-Prefix`,
-so the app needs npd's `strip_prefix = true`.
+## Settings
 
-## Several people
+Plain environment variables, so the app runs anywhere:
 
-`PasswordGate` and `McpRoute` each ask a small object who a request is from.
-Write your own to look people up, for example in a database:
+| Setting | |
+|---|---|
+| `ACCOUNTS_DB` | The file to keep accounts in. Put it in the app's data folder and back it up. |
+| `PUBLIC_URL` | The app's address, such as `https://example.com/docs`. |
+| `DEV_MODE` | `1` on a laptop only. An app with no accounts is then open, as a local test user who is person `"1"`. Refused unless `PUBLIC_URL` is on this computer. |
 
-```python
-class UserLogin:
-    cookie_name = "coach_auth"
+If the app isn't at the root of its site, the web server must take its path off
+each request and send it as `X-Forwarded-Prefix`.
 
-    def sign_in(self, form): ...    # the cookie value to give them, or None
-    def who(self, cookie): ...      # whose cookie this is, or None ("" when there isn't one)
+With [npd](https://github.com/gnatpat/npd) that is:
 
-class UserTokens:
-    def who(self, token): ...       # whose token this is, or None
+```toml
+[app]
+after_install = "setup"         # prints the link for the first account
+
+[nginx]
+strip_prefix = true
+
+[dev]
+start = "env DEV_MODE=1 uv run uvicorn docs.app:app --reload --host 127.0.0.1 --port $PORT"
+
+[env]
+ACCOUNTS_DB = "$NPD_DATA_DIR/accounts.db"
+PUBLIC_URL = "$NPD_PUBLIC_URL"
+
+[backup]
+sqlite = ["$NPD_DATA_DIR/accounts.db"]     # and the app's own database
+
+[commands]
+setup = "uv run python -m natpat_kit setup"
+invite = "uv run python -m natpat_kit invite"
+people = "uv run python -m natpat_kit people"
+reset = "uv run python -m natpat_kit reset"
+remove = "uv run python -m natpat_kit remove"
 ```
 
-Whatever `who` returns is `person(request)` in a route, and
-`person(ctx.request_context.request)` in an MCP tool. With `OnePassword` and
-`OneToken` it is always `"me"`.
+## Managing people
+
+There are no admins in the app. Whoever can log in to its server runs, with
+`npd run <app> …` or `python -m natpat_kit …`:
+
+| Command | What it does |
+|---|---|
+| `setup` | Prints a link for the first person. Does nothing once someone has joined. |
+| `invite [name]` | Prints a link for someone new, who chooses a name and password. They have an id from this moment. |
+| `people` | Lists everyone. |
+| `reset <name>` | Prints a link for someone to choose a new password, or to come back after being removed. |
+| `remove <name>` | Locks someone out everywhere, and keeps their data. |
+
+A link works once, for 7 days. A name can also be a number, such as `'#2'`.
+
+## Moving an app from token links
+
+`McpRoute(…, tokens=accounts, old_links=…)` keeps earlier links working while
+people reconnect. Give it an object with `who(token)`, which returns the person's
+id or None. Take it out once everyone has moved.
+
+## One shared password
+
+`PasswordGate` with `OnePassword`, and `McpRoute` with `OneToken`, are the way
+apps worked before accounts. Everyone is `"me"`. New apps should use accounts.
+
+```python
+app.add_middleware(PasswordGate, title="Docs", accent="#0969da",
+                   login=OnePassword("APP_PASSWORD", cookie_prefix="docs"), keep_params={"d"})
+app.add_middleware(McpRoute, server=mcp, tokens=OneToken("MCP_TOKEN"))
+```
+
+The connector's token is the end of the link, `/mcp/<token>`, or an
+`Authorization: Bearer` header. An app updating from a version without
+`DEV_MODE` must set it in its dev command and its tests, or it won't start there
+without its secrets.
 
 ## Changing it
 

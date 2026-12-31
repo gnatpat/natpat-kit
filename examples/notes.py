@@ -1,29 +1,38 @@
-"""A small app with everything the kit has: a page behind a password, and a
-connector behind a token. From the repo root:
+"""A small app with everything the kit has: a page people sign in to, and a
+connector that ChatGPT and Claude sign them in to. From the repo root:
 
-    APP_PASSWORD=pw MCP_TOKEN=tok uv run uvicorn examples.notes:app
+    export DEV_MODE=1 ACCOUNTS_DB=notes-accounts.db PUBLIC_URL=http://localhost:8000
+    uv run uvicorn examples.notes:app
+
+It opens as a local test user. To try it with accounts, open the link from
+`uv run python -m natpat_kit setup`.
 """
+from collections import defaultdict
+
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, PlainTextResponse
 from starlette.routing import Route
 
-from natpat_kit import McpRoute, OnePassword, OneToken, PageHeaders, PasswordGate
+from natpat_kit import AccountGate, Accounts, McpRoute, PageHeaders, person
 
-notes = ["Buy milk"]
-
+notes = defaultdict(list)       # each person's own, by their id
+accounts = Accounts(cookie_prefix="notes")
 server = MCPServer("Notes")
 
 
 @server.tool(title="Add a note")
-def add_note(text: str) -> str:
+def add_note(text: str, ctx: Context) -> str:
     """Save a note."""
-    notes.append(text)
+    notes[person(ctx.request_context.request)].append(text)
     return "Saved."
 
 
 async def home(request):
-    return HTMLResponse(f"<!doctype html><title>Notes</title><p>{len(notes)} notes</p>")
+    mine = notes[person(request)]
+    return HTMLResponse(f'<!doctype html><title>Notes</title><p>{len(mine)} notes</p>'
+                        '<p><a href="account">Account</a></p>')
 
 
 async def health(request):
@@ -33,7 +42,6 @@ async def health(request):
 app = Starlette(routes=[Route("/", home), Route("/health", health)])
 
 # The last one added sees a request first.
-app.add_middleware(PasswordGate, title="Notes", keep_params={"note"},
-                   login=OnePassword("APP_PASSWORD", cookie_prefix="notes"))
+app.add_middleware(AccountGate, accounts=accounts, title="Notes", keep_params={"note"})
 app.add_middleware(PageHeaders)
-app.add_middleware(McpRoute, server=server, tokens=OneToken("MCP_TOKEN"))
+app.add_middleware(McpRoute, server=server, tokens=accounts)

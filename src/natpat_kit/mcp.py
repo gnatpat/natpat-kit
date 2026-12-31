@@ -8,6 +8,7 @@ from typing import Protocol
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 
+from natpat_kit.accounts import Accounts
 from natpat_kit.people import ME, with_person
 from natpat_kit.secrets import require_secrets, secret
 
@@ -24,8 +25,8 @@ class Tokens(Protocol):
 
 
 class OneToken:
-    """One token, in an environment variable. Refuses to start on the server
-    without it; anywhere else, no token means nobody gets in."""
+    """One token, in an environment variable. Refuses to start
+    without it, except in DEV_MODE, where no token means nobody gets in."""
 
     def __init__(self, env: str) -> None:
         self.env = env
@@ -41,13 +42,29 @@ class McpRoute:
     """Answers /mcp for `server`, an MCPServer from the `mcp` library, and passes
     everything else to the app.
 
-    The token is the end of the link (/mcp/<token>), because ChatGPT can't send
-    a header, or else an `Authorization: Bearer` header. Add this after
-    PasswordGate, so it answers first: a chat app can't fill in the login form.
+    With Accounts, chat apps sign the person in: they are given only /mcp, and
+    find the rest themselves. `old_links` keeps an app's earlier token links
+    working while people reconnect.
+
+    With any other Tokens, the token is the end of the link (/mcp/<token>), or an
+    `Authorization: Bearer` header.
+
+    Add this after the gate, so it answers first: a chat app can't fill in a form.
     """
 
-    def __init__(self, app, *, server, tokens: Tokens) -> None:
-        self.app, self.server, self.tokens = app, server, tokens
+    def __init__(self, app, *, server, tokens: Tokens | Accounts,
+                 old_links: Tokens | None = None) -> None:
+        self.app, self.server = app, server
+        self.accounts = tokens if isinstance(tokens, Accounts) else None
+        self.links = old_links if isinstance(tokens, Accounts) else tokens
+        self.oauth, self.oauth_paths = None, set()
+        if self.accounts:
+            from starlette.routing import Router
+
+            from natpat_kit.oauth import routes
+            found = routes(self.accounts, getattr(server, "name", "") or "App")
+            self.oauth, self.oauth_paths = Router(found), {r.path for r in found}
+            self.accounts.connector = True
         self.endpoint = None
         # The same filter object each time, which a logger only keeps once.
         logging.getLogger("uvicorn.access").addFilter(_hide_token)
@@ -60,17 +77,16 @@ class McpRoute:
                 await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        if scope["type"] == "http" and path in self.oauth_paths:
+            await self.oauth(scope, receive, send)
+            return
         if scope["type"] != "http" or not (path == PATH or path.startswith(PATH + "/")):
             await self.app(scope, receive, send)
             return
         in_link = path[len(PATH):].strip("/")
         who = self._who(scope, in_link)
         if who is None:
-            # A wrong link gets no WWW-Authenticate: it can send a client looking
-            # for a sign-in page there isn't.
-            await JSONResponse({"detail": "MCP token required."}, status_code=401,
-                               headers={} if in_link else {"WWW-Authenticate": "Bearer"})(
-                scope, receive, send)
+            await self._refusal(scope, in_link)(scope, receive, send)
         elif scope["method"] != "POST":
             # There is no stream to open: a GET would be held until nginx gave up.
             await JSONResponse({"detail": "POST only."}, status_code=405,
@@ -78,6 +94,19 @@ class McpRoute:
         else:
             await self.endpoint({**with_person(scope, who), "path": PATH,
                                  "raw_path": PATH.encode()}, receive, send)
+
+    def _refusal(self, scope, in_link: str) -> JSONResponse:
+        headers = {}
+        # A wrong link says nothing about signing in: the link itself needs replacing.
+        if not in_link:
+            headers["WWW-Authenticate"] = "Bearer"
+            if self.accounts:
+                from natpat_kit.oauth import PROTECTED_PATH
+                where = f'resource_metadata="{self.accounts.public_url}{PROTECTED_PATH}"'
+                sent = HTTPConnection(scope).headers.get("authorization")
+                headers["WWW-Authenticate"] = (
+                    f'Bearer error="invalid_token", {where}' if sent else f"Bearer {where}")
+        return JSONResponse({"detail": "MCP token required."}, status_code=401, headers=headers)
 
     def _who(self, scope, in_link: str) -> str | None:
         """A refusal is logged with its reason, since all a chat app says is
@@ -89,12 +118,18 @@ class McpRoute:
             scheme, _, token = header.partition(" ")
             token, where = token.strip(), "header"
             if not header:
-                logger.warning("MCP request refused: no token")
+                # With accounts this is how every chat app starts.
+                if not self.accounts:
+                    logger.warning("MCP request refused: no token")
                 return None
             if scheme.lower() != "bearer":
                 logger.warning("MCP request refused: the header is not a Bearer token")
                 return None
-        who = self.tokens.who(token) if token else None
+        who = None
+        if token and self.accounts and not in_link:
+            who = self.accounts.who_token(token)
+        if token and who is None and self.links:
+            who = self.links.who(token)
         if who is None:
             logger.warning("MCP request refused: wrong token in the %s (%d characters)",
                            where, len(token))

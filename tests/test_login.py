@@ -59,6 +59,12 @@ def test_with_no_password_set_the_site_is_open():
     assert client.post("/login", data={"password": "x"}).headers["location"] == "/"
 
 
+def test_a_password_that_goes_missing_does_not_open_a_server(client, monkeypatch):
+    monkeypatch.delenv("DEV_MODE")
+    monkeypatch.delenv("APP_PASSWORD")
+    assert client.get("/api/x").status_code == 401
+
+
 @pytest.mark.parametrize("path", ["/", "/gym", "/nope"])
 def test_signed_out_an_address_opened_in_a_browser_shows_the_form(client, path):
     page = client.get(path, headers=OPENED)
