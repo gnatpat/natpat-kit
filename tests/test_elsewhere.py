@@ -1,4 +1,5 @@
 """Signing in at an OpenID Connect provider."""
+import asyncio
 import base64
 import hashlib
 import json
@@ -244,6 +245,14 @@ def test_turning_it_on_signs_nobody_out(settings, provider):
     assert who(c) == "1" and provider.calls == []
 
 
+def test_someone_with_an_old_link_who_hasnt_joined_isnt_cut_off_until_removed(accounts):
+    accounts.invite("alex")
+    allowed = lambda who: asyncio.run(accounts.still_allowed(who))
+    assert allowed("1") and not allowed("2")
+    accounts.remove("alex")
+    assert not allowed("1")
+
+
 def test_someone_moves_over_by_signing_in_and_keeps_their_number(settings, provider, capsys):
     accounts, c = joined(settings, "Sam")
     main(["people"])
@@ -289,8 +298,6 @@ def test_changing_provider_means_proving_yourself_again(settings, provider):
     c = browser(accounts)
     sign_in(c, provider)
     accounts.run("UPDATE logins SET place = 'https://old.test'")
-    assert who(c) is None
-    accounts.run("DELETE FROM logins")      # no login, and no password either
     assert who(c) is None
 
 

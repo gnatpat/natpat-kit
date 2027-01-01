@@ -313,8 +313,9 @@ class Elsewhere:
     async def still_allowed(self, person: str) -> bool:
         kept = self.accounts.login_of(person)
         if kept is None:
-            # They joined with a password, and will move over when they next sign in.
-            return self.accounts.has_password(person)
+            # From before signing in was done there. They move over when they next sign in.
+            who = self.accounts.person(person)
+            return who is not None and not who.removed
         if kept.place != self.at:
             return False
         if time.time() - kept.checked < CHECK_SECONDS:

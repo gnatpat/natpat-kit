@@ -1,6 +1,6 @@
 [project]
 name = "natpat-kit"
-version = "0.3.0"
+version = "0.3.1"
 description = "Accounts, sign-in, chat app connectors and page headers shared by the apps on natpat.net"
 requires-python = ">=3.11"
 dependencies = ["starlette>=1.3"]
