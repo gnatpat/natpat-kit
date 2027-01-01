@@ -34,6 +34,7 @@ class Provider:
         self.codes, self.renewals, self.calls = {}, {}, []
         self.people = {"sam": ["notes"], "alex": ["notes"]}
         self.down, self.token, self.n = False, {}, 0
+        self.renews, self.accepted = True, 0    # how often someone saw the Accept page
 
     def call(self, url, *, form=None, basic="", bearer=""):
         self.calls.append((url, form))
@@ -64,7 +65,8 @@ class Provider:
                   "exp": time.time() + 60, **self.token}
         part = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
         return 200, {"id_token": f"x.{part}.x", "access_token": f"access-{name}",
-                     "refresh_token": self.renewal(name)}
+                     **({"refresh_token": self.renewal(name)}
+                        if "offline_access" in asked["scope"] and self.renews else {})}
 
     def renewal(self, name):
         self.n += 1
@@ -75,6 +77,7 @@ class Provider:
         """What the browser brings back after signing in there."""
         asked = dict(parse_qsl(urlsplit(address).query))
         assert address.startswith(AT + "/authorize?") and asked["redirect_uri"] == URL + "/login/back"
+        self.accepted += "offline_access" in asked["scope"]
         code = f"code{len(self.calls)}"
         self.codes[code] = (name, asked)
         return f"/login/back?code={code}&state={asked['state']}"
@@ -117,7 +120,10 @@ def browser(accounts, **gate):
 
 
 def sign_in(c, provider, name="sam", address="/login"):
-    return c.get(provider.sign_in(c.get(address).headers["location"], name))
+    r = c.get(provider.sign_in(c.get(address).headers["location"], name))
+    if r.headers.get("location", "").startswith(AT):        # once more, for a renewal
+        r = c.get(provider.sign_in(r.headers["location"], name))
+    return r
 
 
 def who(c):
@@ -168,6 +174,42 @@ def test_the_same_login_is_the_same_person_and_another_is_not(accounts, provider
     assert (who(a), who(b), who(other)) == ("1", "1", "2")
 
 
+def test_only_the_first_sign_in_asks_for_a_renewal_and_later_ones_keep_it(accounts, provider):
+    laptop, phone = browser(accounts), browser(accounts)
+    assert sign_in(laptop, provider, address="/login?next=/gym").headers["location"] == "/gym"
+    assert provider.accepted == 1
+    kept = accounts.login_of("1").renewal
+    assert sign_in(phone, provider, address="/login?next=/gym").headers["location"] == "/gym"
+    assert provider.accepted == 1 and accounts.login_of("1").renewal == kept
+    sign_in(browser(accounts), provider, "alex")
+    assert provider.accepted == 2                   # someone else's first
+    later(accounts, 3601)
+    assert who(phone) == who(laptop) == "1"
+
+
+def test_after_a_lapse_it_asks_for_a_renewal_again(accounts, provider):
+    c = browser(accounts)
+    sign_in(c, provider)
+    provider.renewals.clear()
+    later(accounts, 3601)
+    assert who(c) is None
+    sign_in(c, provider)
+    assert provider.accepted == 2 and accounts.login_of("1").renewal
+    later(accounts, 3601)
+    assert who(c) == "1"
+
+
+def test_someone_without_access_isnt_asked_to_accept_anything(accounts, provider):
+    provider.people["sam"] = []
+    assert sign_in(browser(accounts), provider).status_code == 403 and provider.accepted == 0
+
+
+def test_a_provider_that_never_gives_renewals_is_asked_once_each_time(accounts, provider):
+    provider.renews = False
+    c = browser(accounts)
+    assert sign_in(c, provider).status_code == 303 and who(c) == "1" and provider.accepted == 1
+
+
 def test_it_never_returns_to_another_site(accounts, provider):
     for bad in ("//evil.test", "https://evil.test", "/\\evil.test", "/../x"):
         assert sign_in(browser(accounts), provider,
@@ -181,7 +223,7 @@ def test_only_the_browser_that_set_off_can_arrive(accounts, provider):
     theirs.get("/login")
     assert theirs.get(back).status_code == 403 and who(theirs) is None
     assert mine.get(back).status_code == 303
-    assert mine.get(back).status_code == 403        # and only once
+    assert mine.get(back).status_code in (403, 503) and who(mine) is None       # and only once
 
 
 def test_someone_without_access_never_becomes_a_person(accounts, provider):

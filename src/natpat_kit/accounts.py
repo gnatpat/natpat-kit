@@ -252,6 +252,10 @@ class Accounts:
                         person)
         return OtherLogin(*rows[0]) if rows else None
 
+    def has_renewal(self, place: str, subject: str) -> bool:
+        return bool(self.run("SELECT 1 FROM logins WHERE place = ? AND subject = ? AND renewal "
+                             "IS NOT NULL", place, subject))
+
     def has_password(self, person: str) -> bool:
         return bool(self.run("SELECT 1 FROM people WHERE id = ? AND password IS NOT NULL "
                              "AND removed IS NULL", person))
@@ -260,14 +264,16 @@ class Accounts:
                key: str = "", here: str | None = None, add: bool = False) -> str:
         """The person here that a login from somewhere else belongs to.
 
-        key    a one-time link they opened, which ties the login to its person
-        here   who this browser is already signed in as
-        add    whether someone new becomes a person
+        key      a one-time link they opened, which ties the login to its person
+        here     who this browser is already signed in as
+        renewal  None keeps the one there is
+        add      whether someone new becomes a person
         """
         with self.together():
-            rows = self.run("SELECT l.person, p.removed FROM logins l JOIN people p "
+            rows = self.run("SELECT l.person, p.removed, l.renewal FROM logins l JOIN people p "
                             "ON p.id = l.person WHERE place = ? AND subject = ?", place, subject)
             known, removed = (str(rows[0][0]), rows[0][1]) if rows else (None, None)
+            renewal = renewal or (rows[0][2] if rows else None)
             if key:
                 link = self.find("join", key)
                 if link is None or link.person is None:

@@ -115,7 +115,9 @@ works for several apps. The app's code doesn't change, only its settings:
 The app still has its own people, with the same permanent ids, and its own chat app
 connections. It asks the provider about each of them at most hourly, when they use it:
 someone who loses access is locked out, and if there is no answer people carry on for a
-week. A provider that gives no renewal tokens means signing in once a week.
+week. That takes a renewal token, which a provider may ask the person to agree to. They are
+asked the first time they use the app, not on each device. A provider that gives none means
+signing in once a week.
 
 **Turning it on** signs nobody out. Each person moves over by opening `login` in a browser
 where they are signed in, if their name is the same in both places. Otherwise `reset` gives

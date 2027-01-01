@@ -251,17 +251,22 @@ class Elsewhere:
                     + self._button(request, {"join": key}))
 
     async def _leave(self, gate: AccountGate, request: Request) -> Response:
-        """Off to the provider. What is needed on the way back is in a cookie, and the
-        rest is made from it, so nothing is stored for people who never return."""
         key = request.query_params.get("join", "")
         here = self.accounts.who(request.cookies.get(self.accounts.cookie_name, ""))
         if here and not key and self.accounts.login_of(here) and await self.still_allowed(here):
             return RedirectResponse(public_prefix(request), status_code=303)
+        next_page = gate.page_in_app(request.query_params.get("next", "/"))
+        return await self._go(request, key, next_page, renewal=False)
+
+    async def _go(self, request: Request, key: str, next_page: str, *, renewal: bool) -> Response:
+        """Off to the provider. What is needed on the way back is in a cookie, and the
+        rest is made from it, so nothing is stored for people who never return.
+
+        renewal  ask for one, which a provider may only give once the person agrees"""
         found = await asyncio.to_thread(self._provider)
         trip = secrets.token_urlsafe(32)
         scopes = ["openid", "profile", *(["groups"] if self.group else []),
-                  *(["offline_access"] if "offline_access" in found.get("scopes_supported", [])
-                    else [])]
+                  *(["offline_access"] if renewal else [])]
         address = found["authorization_endpoint"]
         response = RedirectResponse(address + ("&" if "?" in address else "?") + urlencode({
             "response_type": "code", "client_id": self.id, "redirect_uri": self.back,
@@ -269,8 +274,8 @@ class Elsewhere:
             "nonce": _made(trip, "nonce"), "code_challenge_method": "S256",
             "code_challenge": _sha(_made(trip, "verifier"))}), status_code=303,
             headers={"Cache-Control": "no-store"})
-        next_page = gate.page_in_app(request.query_params.get("next", "/"))
-        value = ".".join((trip, quote(key, safe=""), quote(next_page, safe="").replace(".", "%2E")))
+        value = ".".join((trip, quote(key, safe=""), quote(next_page, safe="").replace(".", "%2E"),
+                          "renewal" if renewal else ""))
         response.set_cookie(self.cookie_name, value, max_age=LEAVING_SECONDS,
                             path=public_prefix(request), httponly=True, samesite="lax",
                             secure=request.headers.get("x-forwarded-proto") == "https")
@@ -280,7 +285,7 @@ class Elsewhere:
         sent = request.query_params
         parts = request.cookies.get(self.cookie_name, "").split(".")
         # Only the browser that set off may arrive, and only with an answer to its question.
-        if len(parts) != 3 or not parts[0] or not secrets.compare_digest(
+        if len(parts) != 4 or not parts[0] or not secrets.compare_digest(
                 sent.get("state", "").encode(), _made(parts[0], "state").encode()):
             raise Refused("That took too long, or was started somewhere else. Try again.")
         trip, key, next_page = parts[0], unquote(parts[1]), gate.page_in_app(unquote(parts[2]))
@@ -295,6 +300,11 @@ class Elsewhere:
         if self.group and self.group not in _groups(claims):
             raise Refused(f"You don't have {gate.title} yet. Ask whoever runs it to give you "
                           "access.")
+        # One renewal does for all of someone's browsers, so only their first sign-in asks.
+        if not (renewal or parts[3] or self.accounts.has_renewal(self.at, claims["sub"])):
+            found = await asyncio.to_thread(self._provider)
+            if "offline_access" in found.get("scopes_supported", []):
+                return await self._go(request, key, next_page, renewal=True)
         here = self.accounts.who(request.cookies.get(self.accounts.cookie_name, ""))
         name = next((claims[k] for k in ("preferred_username", "name")
                      if isinstance(claims.get(k), str)), "")
