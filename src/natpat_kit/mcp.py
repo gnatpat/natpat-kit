@@ -85,6 +85,9 @@ class McpRoute:
             return
         in_link = path[len(PATH):].strip("/")
         who = self._who(scope, in_link)
+        if who and self.accounts and not await self.accounts.still_allowed(who):
+            logger.warning("MCP request refused: this person has to sign in to the app again")
+            who = None
         if who is None:
             await self._refusal(scope, in_link)(scope, receive, send)
         elif scope["method"] != "POST":

@@ -28,6 +28,15 @@ FAILED_LOGIN_DELAY = 1.0
 _PAGE = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]*")
 
 
+def get_or_post_only() -> Response:
+    return JSONResponse({"detail": "GET or POST only."}, status_code=405,
+                        headers={"Allow": "GET, POST"})
+
+
+def get_only() -> Response:
+    return JSONResponse({"detail": "GET only."}, status_code=405, headers={"Allow": "GET"})
+
+
 class Login(Protocol):
     """How PasswordGate checks who someone is."""
 
@@ -96,21 +105,21 @@ class PasswordGate:
         self.app, self.login = app, login
         self.title, self.accent = title, accent
         self.open, self.keep_params = set(open), set(keep_params)
-        self._one_at_a_time = asyncio.Lock()
+        self.one_at_a_time = asyncio.Lock()
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
-            self._one_at_a_time = asyncio.Lock()    # one belongs to one event loop
+            self.one_at_a_time = asyncio.Lock()    # one belongs to one event loop
         if scope["type"] not in ("http", "websocket") or scope["path"] in self.open:
             await self.app(scope, receive, send)
             return
         response: Response | WebSocketClose
         if scope["type"] == "http" and scope["path"] == LOGIN_PATH:
-            response = await self._login(Request(scope, receive))
+            response = await self.password_login(Request(scope, receive))
             await response(scope, receive, send)
             return
         request = HTTPConnection(scope)
-        who = self._who(request)
+        who = await self._who(request)
         if who is not None:
             await self.app(with_person(scope, who), receive, send)
             return
@@ -118,15 +127,15 @@ class PasswordGate:
             response = WebSocketClose(code=1008, reason="Password required.")
         elif scope["method"] == "GET" and "text/html" in request.headers.get("accept", ""):
             # Only a browser opening an address asks for a page by name.
-            response = self._form(request, self._page(f"{scope['path']}?{request.url.query}"))
+            response = self._form(request, self.page_in_app(f"{scope['path']}?{request.url.query}"))
         else:
             response = JSONResponse({"detail": "Password required."}, status_code=401)
         await response(scope, receive, send)
 
-    def _who(self, request: HTTPConnection) -> str | None:
+    async def _who(self, request: HTTPConnection) -> str | None:
         return self.login.who(request.cookies.get(self.login.cookie_name, ""))
 
-    def _page(self, address: str) -> str:
+    def page_in_app(self, address: str) -> str:
         """The page an address names, such as "/gym?id=7", or "/". It comes from
         the form, so only a plain path will do, which can't leave the app."""
         path, _, query = address.partition("?")
@@ -138,29 +147,28 @@ class PasswordGate:
     def _public_page(self, page: str, request: HTTPConnection) -> str:
         return public_prefix(request) + page[1:]
 
-    async def _login(self, request: Request) -> Response:
+    async def password_login(self, request: Request) -> Response:
         prefix = public_prefix(request)
         if request.method in ("GET", "HEAD"):
-            if self._who(request) is not None:
+            if await self._who(request) is not None:
                 return RedirectResponse(prefix, status_code=303)
             return self._form(request, "/", status=200)
         if request.method != "POST":
-            return JSONResponse({"detail": "GET or POST only."}, status_code=405,
-                                headers={"Allow": "GET, POST"})
+            return get_or_post_only()
         form = await read_form(request)
-        next_page = self._page(form.get("next", "/"))
+        next_page = self.page_in_app(form.get("next", "/"))
         response = RedirectResponse(self._public_page(next_page, request), status_code=303)
         if self.login.who("") is not None:      # open: there is nothing to sign in to
             return response
-        async with self._one_at_a_time:
+        async with self.one_at_a_time:
             cookie = await asyncio.to_thread(self.login.sign_in, form)
             if cookie is None:
                 await asyncio.sleep(FAILED_LOGIN_DELAY)
                 return self._form(request, next_page, problem=self.wrong)
-        self._give_cookie(request, response, cookie)
+        self.give_cookie(request, response, cookie)
         return response
 
-    def _give_cookie(self, request: HTTPConnection, response: Response, cookie: str) -> None:
+    def give_cookie(self, request: HTTPConnection, response: Response, cookie: str) -> None:
         response.set_cookie(self.login.cookie_name, cookie, max_age=COOKIE_MAX_AGE,
                             path=public_prefix(request), httponly=True, samesite="lax",
                             secure=request.headers.get("x-forwarded-proto") == "https")

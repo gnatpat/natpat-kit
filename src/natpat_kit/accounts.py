@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS connections (
 CREATE TABLE IF NOT EXISTS clients (
     id TEXT PRIMARY KEY, data TEXT NOT NULL, created INTEGER NOT NULL,
     used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS logins (
+    person INTEGER PRIMARY KEY, place TEXT NOT NULL, subject TEXT NOT NULL, renewal TEXT,
+    checked INTEGER NOT NULL, UNIQUE (place, subject));
 COMMIT;
 """
 
@@ -83,6 +86,16 @@ class Connection:
     created: int
 
 
+@dataclass(frozen=True)
+class OtherLogin:
+    """Who someone is somewhere else. `renewal` is for asking about them again. It is
+    kept as it is, because it has to be sent, and is no use without the app's secret."""
+    place: str
+    subject: str
+    renewal: str | None
+    checked: int
+
+
 class Accounts:
     """Checks who a request is from, for AccountGate and McpRoute.
 
@@ -112,6 +125,8 @@ class Accounts:
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.executescript(_SCHEMA)
+        from natpat_kit.identity import from_settings
+        self.identity = from_settings(self)
         if self._open():
             logger.warning("DEV_MODE: there are no accounts, so everyone is a local test user")
 
@@ -180,12 +195,16 @@ class Accounts:
         found = self.find("access", token) if token else None
         return found.person if found else None
 
+    async def still_allowed(self, person: str) -> bool:
+        """Whether someone with a good cookie or token may still come in. Somewhere else
+        may decide that, and is asked now and then."""
+        return await self.identity.still_allowed(person)
+
     def _open(self) -> bool:
         return self.dev and not self.any_joined()
 
     def any_joined(self) -> bool:
-        return bool(self.run("SELECT 1 FROM people WHERE password IS NOT NULL "
-                             "AND removed IS NULL LIMIT 1"))
+        return bool(self.run(f"SELECT 1 FROM people WHERE {_JOINED} AND removed IS NULL LIMIT 1"))
 
     # --- signing in ---
 
@@ -203,7 +222,7 @@ class Accounts:
             if not self.run("SELECT 1 FROM people WHERE id = ? AND password = ? "
                             "AND removed IS NULL", person, kept):
                 return None
-            return self.give("session", SESSION_SECONDS, person=str(person))
+            return self.let_in(str(person))
 
     def sign_out(self, cookie: str) -> None:
         self.drop("session", cookie)
@@ -221,6 +240,111 @@ class Accounts:
                 raise AccountError("Your password was changed somewhere else.")
             self.run("DELETE FROM keys WHERE person = ? AND kind IN ('session', 'join')", person)
             return self.give("session", SESSION_SECONDS, person=person)
+
+    def let_in(self, person: str) -> str:
+        """The cookie for someone who has shown who they are."""
+        return self.give("session", SESSION_SECONDS, person=person)
+
+    # --- people who sign in somewhere else ---
+
+    def login_of(self, person: str) -> OtherLogin | None:
+        rows = self.run("SELECT place, subject, renewal, checked FROM logins WHERE person = ?",
+                        person)
+        return OtherLogin(*rows[0]) if rows else None
+
+    def has_password(self, person: str) -> bool:
+        return bool(self.run("SELECT 1 FROM people WHERE id = ? AND password IS NOT NULL "
+                             "AND removed IS NULL", person))
+
+    def arrive(self, place: str, subject: str, name: str, renewal: str | None, *,
+               key: str = "", here: str | None = None, add: bool = False) -> str:
+        """The person here that a login from somewhere else belongs to.
+
+        key    a one-time link they opened, which ties the login to its person
+        here   who this browser is already signed in as
+        add    whether someone new becomes a person
+        """
+        with self.together():
+            rows = self.run("SELECT l.person, p.removed FROM logins l JOIN people p "
+                            "ON p.id = l.person WHERE place = ? AND subject = ?", place, subject)
+            known, removed = (str(rows[0][0]), rows[0][1]) if rows else (None, None)
+            if key:
+                link = self.find("join", key)
+                if link is None or link.person is None:
+                    raise AccountError("That link no longer works. Ask for a new one.")
+                if known not in (None, link.person):
+                    raise AccountError("You already use this app with that login, as someone else.")
+                self.take("join", key)
+                person = link.person
+            elif known:
+                if removed is not None:
+                    raise AccountError("You can't use this app any more.")
+                person = known
+            else:
+                person = self._moving(here, name) or self._new(name, add)
+            self.run("INSERT INTO logins VALUES (?, ?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET "
+                     "place = excluded.place, subject = excluded.subject, "
+                     "renewal = excluded.renewal, checked = excluded.checked",
+                     person, place, subject, renewal, int(time.time()))
+            # Their old password would otherwise work again if the app went back to passwords.
+            self.run("UPDATE people SET password = NULL WHERE id = ?", person)
+            old = self.run("SELECT name FROM people WHERE id = ? AND (name IS NULL OR removed "
+                           "IS NOT NULL)", person)
+            if old:     # new here, or back after someone may have taken their name
+                name = self._free_name(old[0][0] or name)
+                self.run("UPDATE people SET name = ?, name_key = ?, removed = NULL WHERE id = ?",
+                         name, _name_key(name), person)
+            return person
+
+    def _moving(self, here: str | None, name: str) -> str | None:
+        """Someone who joined with a password, signing in elsewhere for the first time
+        in a browser that knows them. Another name means someone else is using it."""
+        rows = self.run("SELECT 1 FROM people WHERE id = ? AND name_key = ? AND password IS NOT "
+                        "NULL AND id NOT IN (SELECT person FROM logins)", here, _name_key(name))
+        return here if rows else None
+
+    def _new(self, name: str, add: bool) -> str:
+        if not add:
+            raise AccountError("You need an invitation to use this app. Ask whoever runs it.")
+        if self.run("SELECT 1 FROM people WHERE password IS NOT NULL AND removed IS NULL AND id "
+                    "NOT IN (SELECT person FROM logins) LIMIT 1"):
+            # They may be that person, and would find their things gone.
+            raise AccountError("Someone here hasn't moved to this way of signing in yet. If that "
+                               "is you, use a browser where you are still signed in, or ask for a "
+                               "link. If not, ask whoever runs this app.")
+        name = self._free_name(name)
+        return str(self.run("INSERT INTO people (name, name_key, created) VALUES (?, ?, ?) "
+                            "RETURNING id", name, _name_key(name), int(time.time()))[0][0])
+
+    def _free_name(self, name: str) -> str:
+        name = " ".join("".join(c for c in name if c.isprintable()).split()).lstrip("# ")
+        name, n = name[:MAX_NAME - 4].strip() or "Someone", 1
+        free = name
+        while self._id_of(free) is not None:
+            n += 1
+            free = f"{name} {n}"
+        return free
+
+    def renewed(self, person: str, renewal: str) -> None:
+        self.run("UPDATE logins SET renewal = ?, checked = ? WHERE person = ?", renewal,
+                 int(time.time()), person)
+
+    def sign_in_again(self, person: str) -> None:
+        """Signed out everywhere. Connected chat apps work again once they're back."""
+        with self.together():
+            self.run("UPDATE logins SET renewal = NULL, checked = 0 WHERE person = ?", person)
+            self.run("DELETE FROM keys WHERE person = ? AND kind = 'session'", person)
+
+    def lock_out(self, person: str) -> None:
+        """Signed out everywhere, and chat apps disconnected. They stay a person here,
+        and get back in if they are let in again."""
+        with self.together():
+            self.run("UPDATE logins SET renewal = NULL, checked = 0 WHERE person = ?", person)
+            self._forget_keys(person)
+
+    def _forget_keys(self, person: str | int) -> None:
+        self.run("DELETE FROM keys WHERE person = ?", person)
+        self.run("DELETE FROM connections WHERE person = ?", person)
 
     # --- one-time links ---
 
@@ -278,8 +402,9 @@ class Accounts:
                 raise AccountError(f"There is already someone called {name}.")
             self.run("UPDATE people SET name = ?, name_key = ?, password = ?, removed = NULL "
                      "WHERE id = ?", name, _name_key(name), kept, who.id)
+            self.run("DELETE FROM logins WHERE person = ?", who.id)
             self.run("DELETE FROM keys WHERE person = ? AND kind = 'session'", who.id)
-            return self.give("session", SESSION_SECONDS, person=who.id)
+            return self.let_in(who.id)
 
     # --- people ---
 
@@ -300,8 +425,7 @@ class Accounts:
         with self.together():
             person = self._find_person(who, removed=False)
             self.run("UPDATE people SET removed = ? WHERE id = ?", int(time.time()), person)
-            self.run("DELETE FROM keys WHERE person = ?", person)
-            self.run("DELETE FROM connections WHERE person = ?", person)
+            self._forget_keys(person)
         found = self.person(str(person))
         assert found is not None
         return found
@@ -347,7 +471,8 @@ class Accounts:
                 self.run("DELETE FROM keys WHERE connection = ?", connection)
 
 
-_PEOPLE = "SELECT id, name, password IS NOT NULL, removed IS NOT NULL FROM people"
+_JOINED = "(password IS NOT NULL OR id IN (SELECT person FROM logins))"
+_PEOPLE = f"SELECT id, name, {_JOINED}, removed IS NOT NULL FROM people"
 
 
 def _person(row) -> Person:

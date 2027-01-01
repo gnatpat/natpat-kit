@@ -20,6 +20,12 @@
   `take`, in the same `together()` as what it allows.
 - **A chat app may renew from two machines at once**, so a replaced renewal token
   works for another minute. ChatGPT does.
+- **A good cookie or token isn't enough**: ask `accounts.still_allowed(person)` too, as
+  the gate and `McpRoute` do. It may wait for the network, so it is async.
+- **A login from somewhere else is its place and subject, never its name.** A name only
+  counts with a browser that is already signed in as that person.
+- **Signed out is a 401 with a page, never a redirect.** Apps that work offline show their
+  saved copy when they see it.
 - **Anyone can register as a chat app.** What protects people is `CHAT_APPS`, the
   only places a browser is sent back to: compare scheme and host, never a prefix.
 - **Never log or return what was sent as a token or password.** It may be nearly right.

@@ -67,6 +67,9 @@ _PAGE = """<!doctype html>
         border: 1px solid light-dark(#c3c9d0, #4a5058); background: transparent; color: inherit; }}
       button {{ padding: 10px; border: 0; cursor: pointer; background: {accent}; color: #fff;
         font-weight: 600; }}
+      a.button {{ display: block; box-sizing: border-box; width: 100%; padding: 10px;
+        border-radius: 6px; background: {accent}; color: #fff; font-weight: 600;
+        text-align: center; text-decoration: none; }}
       button.quiet {{ margin-top: 8px; background: transparent; color: inherit;
         border: 1px solid light-dark(#c3c9d0, #4a5058); font-weight: 400; }}
       .row {{ display: flex; align-items: center; justify-content: space-between; gap: 12px;

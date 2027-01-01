@@ -50,6 +50,9 @@ Plain environment variables, so the app runs anywhere:
 | `PUBLIC_URL` | The app's address, such as `https://example.com/docs`. |
 | `DEV_MODE` | `1` on a laptop only. An app with no accounts is then open, as a local test user who is person `"1"`. Refused unless `PUBLIC_URL` is on this computer. |
 
+These are for [signing in somewhere else](#signing-in-somewhere-else): `SIGN_IN_AT`,
+`SIGN_IN_ID`, `SIGN_IN_SECRET`, `SIGN_IN_GROUP`, `SIGN_IN_ADDS_PEOPLE`, `SIGN_OUT_AT`.
+
 If the app isn't at the root of its site, the web server must take its path off
 each request and send it as `X-Forwarded-Prefix`.
 
@@ -94,6 +97,35 @@ There are no admins in the app. Whoever can log in to its server runs, with
 | `remove <name>` | Locks someone out everywhere, and keeps their data. |
 
 A link works once, for 7 days. A name can also be a number, such as `'#2'`.
+
+## Signing in somewhere else
+
+An app keeps its own passwords unless it is told where else people sign in. That can be
+any OpenID Connect provider, such as Authelia, Keycloak or Google, and one login then
+works for several apps. The app's code doesn't change, only its settings:
+
+| Setting | |
+|---|---|
+| `SIGN_IN_AT` | The provider's address, exactly as it gives it (its "issuer"). |
+| `SIGN_IN_ID`, `SIGN_IN_SECRET` | What the provider calls this app, and the secret it gave you. Tell it to send people back to `<PUBLIC_URL>/login/back`. |
+| `SIGN_IN_GROUP` | Optional. Only people the provider says are in this group get in. |
+| `SIGN_IN_ADDS_PEOPLE` | `1` makes someone new a person here when they first arrive. Use it only if the provider decides who may use the app. Without it, they need a link from `invite`. |
+| `SIGN_OUT_AT` | Optional. Where signing out goes next, to sign out there too. |
+
+The app still has its own people, with the same permanent ids, and its own chat app
+connections. It asks the provider about each of them at most hourly, when they use it:
+someone who loses access is locked out, and if there is no answer people carry on for a
+week. A provider that gives no renewal tokens means signing in once a week.
+
+**Turning it on** signs nobody out. Each person moves over by opening `login` in a browser
+where they are signed in, if their name is the same in both places. Otherwise `reset` gives
+a link that ties them to whoever signs in with it. Nobody new is added until everyone has
+moved or been removed: `people` shows who hasn't.
+
+**Turning it off** brings back the app's own passwords. `reset` gives each person a link to
+choose one, and they keep their id.
+
+To add another way of signing in, write an `Identity` (`identity.py`).
 
 ## Moving an app from token links
 
